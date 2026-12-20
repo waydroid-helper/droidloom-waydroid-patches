@@ -1,0 +1,510 @@
+diff --git a/runtime/droidloom-gpu-server/src/compressed.rs b/runtime/droidloom-gpu-server/src/compressed.rs
+index f205fb7..de16eb0 100644
+--- a/runtime/droidloom-gpu-server/src/compressed.rs
++++ b/runtime/droidloom-gpu-server/src/compressed.rs
+@@ -526,6 +526,12 @@ pub unsafe fn h_vkCreateImageView(s: &mut Server, record: *mut u8) -> *mut u8 {
+         let f = record.add(8).cast::<frame::vkCreateImageView>();
+         let device = s.h((*f).device) as usize;
+         let info: *mut VkImageViewCreateInfo = rt::at(record, (*f).pCreateInfo);
++        if let Some(depth) = &mut s.depth
++            && (*info).format == crate::depth::D24S8
++            && depth.images.contains(&(*info).image)
++        {
++            depth.views.insert((*f).pView);
++        }
+         patch_VkImageViewCreateInfo(s, record, info);
+         let mut usage = VkImageViewUsageCreateInfo { sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, pNext: core::ptr::null(), usage: 0 };
+         if let Some(c) = s.compressed.get(&(*info).image) {
+diff --git a/runtime/droidloom-gpu-server/src/depth.rs b/runtime/droidloom-gpu-server/src/depth.rs
+new file mode 100644
+index 0000000..e82cb5c
+--- /dev/null
++++ b/runtime/droidloom-gpu-server/src/depth.rs
+@@ -0,0 +1,310 @@
++//! Some Android renderers load or sample D24 after declaring its contents
++//! disposable. Use compatible render passes only for depth images that can
++//! carry data between passes. Vulkan render passes are framebuffer-independent.
++
++use core::{mem::MaybeUninit, ptr, slice};
++use std::collections::{HashMap, HashSet};
++
++use droidloom_gpu_protocol::generated::{frame, vk::*};
++use droidloom_gpu_protocol::layout::Header;
++
++use crate::{
++    generated, manual,
++    rt::{self, Server},
++};
++
++pub const D24S8: VkFormat = 129;
++const ATTACHMENT_MAY_ALIAS: u32 = 1;
++const FRAMEBUFFER_IMAGELESS: u32 = 1;
++const GENERAL: VkImageLayout = 1;
++const DEPTH_STENCIL_ATTACHMENT_OPTIMAL: VkImageLayout = 3;
++const DEPTH_STENCIL_READ_ONLY_OPTIMAL: VkImageLayout = 4;
++const LOAD: VkAttachmentLoadOp = 0;
++const STORE: VkAttachmentStoreOp = 0;
++const LOAD_DONT_CARE: VkAttachmentLoadOp = 2;
++const STORE_DONT_CARE: VkAttachmentStoreOp = 1;
++
++pub fn reusable(usage: u32, flags: u32) -> bool {
++    const DEPTH_ATTACHMENT: u32 = 0x20;
++    const TRANSIENT_ATTACHMENT: u32 = 0x40;
++    const TRANSFER_SRC_SAMPLED_OR_INPUT: u32 = 0x1 | 0x4 | 0x80;
++    const ALIAS: u32 = 0x400;
++    usage & DEPTH_ATTACHMENT != 0
++        && usage & TRANSFER_SRC_SAMPLED_OR_INPUT != 0
++        && usage & TRANSIENT_ATTACHMENT == 0
++        && flags & ALIAS == 0
++}
++
++fn preserve(layout: VkImageLayout, load: &mut VkAttachmentLoadOp, store: &mut VkAttachmentStoreOp) {
++    if matches!(
++        layout,
++        GENERAL | DEPTH_STENCIL_ATTACHMENT_OPTIMAL | DEPTH_STENCIL_READ_ONLY_OPTIMAL
++    ) {
++        if *load == LOAD_DONT_CARE {
++            *load = LOAD;
++        }
++        if *store == STORE_DONT_CARE {
++            *store = STORE;
++        }
++    }
++}
++
++#[derive(Default)]
++pub struct Depth {
++    // Guest IDs are unique across devices and are removed before reuse.
++    pub images: HashSet<u64>,
++    pub views: HashSet<u64>,
++    framebuffers: HashMap<u64, Vec<usize>>,
++    passes: HashMap<u64, Pass>,
++}
++
++type CreateVariant = unsafe fn(&mut Server, *mut u8, &[usize]) -> VkRenderPass;
++
++struct Pass {
++    // Offsets in the original wire record stay valid in an aligned copy.
++    // Keeping the recipe avoids guessing the framebuffer at creation or
++    // allocating every possible combination of attachments in advance.
++    // The C structs in a record can contain uninitialized padding.
++    wire: Box<[MaybeUninit<u64>]>,
++    create: CreateVariant,
++    candidates: Vec<usize>,
++    variants: HashMap<Vec<usize>, VkRenderPass>,
++}
++
++macro_rules! render_pass {
++    ($entry:ident, $variant:ident, $cmd:ident, $info:ty, $attachment:ty, $patch:ident) => {
++        pub unsafe fn $entry(s: &mut Server, record: *mut u8) -> *mut u8 {
++            let f = &*record.add(8).cast::<frame::$cmd>();
++            if let Some(depth) = &mut s.depth {
++                let info = &*rt::at::<$info>(record, f.pCreateInfo);
++                let at = rt::at::<$attachment>(record, info.pAttachments as i64);
++                let mut candidates = Vec::new();
++                for i in 0..info.attachmentCount as usize {
++                    let a = &*at.add(i);
++                    let (mut load, mut store) = (a.loadOp, a.storeOp);
++                    preserve(a.initialLayout, &mut load, &mut store);
++                    if a.format == D24S8
++                        && a.flags & ATTACHMENT_MAY_ALIAS == 0
++                        && (load, store) != (a.loadOp, a.storeOp)
++                    {
++                        candidates.push(i);
++                    }
++                }
++                if !candidates.is_empty() {
++                    let words = (*record.cast::<Header>()).size as usize / size_of::<u64>();
++                    depth.passes.insert(
++                        f.pRenderPass,
++                        Pass {
++                            wire: slice::from_raw_parts(record.cast::<MaybeUninit<u64>>(), words).into(),
++                            create: $variant,
++                            candidates,
++                            variants: HashMap::new(),
++                        },
++                    );
++                }
++            }
++            generated::$entry(s, record)
++        }
++
++        unsafe fn $variant(s: &mut Server, record: *mut u8, slots: &[usize]) -> VkRenderPass {
++            let f = &*record.add(8).cast::<frame::$cmd>();
++            let info = rt::at::<$info>(record, f.pCreateInfo);
++            generated::$patch(s, record, info);
++            for &i in slots {
++                let a = &mut *(*info).pAttachments.cast_mut().add(i);
++                preserve(a.initialLayout, &mut a.loadOp, &mut a.storeOp);
++            }
++            let mut pass = 0;
++            let result = (s.fns.$cmd)(s.h(f.device) as usize, info, ptr::null(), &raw mut pass);
++            if result == VK_SUCCESS { pass } else { 0 }
++        }
++    };
++}
++
++render_pass!(
++    h_vkCreateRenderPass,
++    create,
++    vkCreateRenderPass,
++    VkRenderPassCreateInfo,
++    VkAttachmentDescription,
++    patch_VkRenderPassCreateInfo
++);
++render_pass!(
++    h_vkCreateRenderPass2,
++    create2,
++    vkCreateRenderPass2,
++    VkRenderPassCreateInfo2,
++    VkAttachmentDescription2,
++    patch_VkRenderPassCreateInfo2
++);
++
++pub unsafe fn h_vkDestroyRenderPass(s: &mut Server, record: *mut u8) -> *mut u8 {
++    let f = &*record.add(8).cast::<frame::vkDestroyRenderPass>();
++    if let Some(pass) = s.depth.as_mut().and_then(|d| d.passes.remove(&f.renderPass)) {
++        let device = s.h(f.device) as usize;
++        for variant in pass.variants.into_values().filter(|&v| v != 0) {
++            (s.fns.vkDestroyRenderPass)(device, variant, ptr::null());
++        }
++    }
++    generated::h_vkDestroyRenderPass(s, record)
++}
++
++pub unsafe fn h_vkDestroyImageView(s: &mut Server, record: *mut u8) -> *mut u8 {
++    if let Some(depth) = &mut s.depth {
++        let f = &*record.add(8).cast::<frame::vkDestroyImageView>();
++        depth.views.remove(&f.imageView);
++    }
++    generated::h_vkDestroyImageView(s, record)
++}
++
++pub unsafe fn h_vkCreateFramebuffer(s: &mut Server, record: *mut u8) -> *mut u8 {
++    let f = &*record.add(8).cast::<frame::vkCreateFramebuffer>();
++    let info = rt::at::<VkFramebufferCreateInfo>(record, f.pCreateInfo);
++    let mut slots = Vec::new();
++    if let Some(depth) = &s.depth
++        && (*info).flags & FRAMEBUFFER_IMAGELESS == 0
++    {
++        let views = rt::at::<u64>(record, (*info).pAttachments as i64);
++        for i in 0..(*info).attachmentCount as usize {
++            if depth.views.contains(&*views.add(i)) {
++                slots.push(i);
++            }
++        }
++    }
++    let next = generated::h_vkCreateFramebuffer(s, record);
++    if let Some(depth) = &mut s.depth {
++        // Imageless framebuffer attachments must match the declared image
++        // flags and usage. The generated handler has relocated the chain.
++        if (*info).flags & FRAMEBUFFER_IMAGELESS != 0
++            && let Some(attachments) = manual::find::<VkFramebufferAttachmentsCreateInfo>(
++                (*info).pNext,
++                VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO,
++            )
++        {
++            for i in 0..(*attachments).attachmentImageInfoCount as usize {
++                let image = &*(*attachments).pAttachmentImageInfos.add(i);
++                if reusable(image.usage, image.flags) {
++                    slots.push(i);
++                }
++            }
++        }
++        if !slots.is_empty() {
++            depth.framebuffers.insert(f.pFramebuffer, slots);
++        }
++    }
++    next
++}
++
++pub unsafe fn h_vkDestroyFramebuffer(s: &mut Server, record: *mut u8) -> *mut u8 {
++    if let Some(depth) = &mut s.depth {
++        let f = &*record.add(8).cast::<frame::vkDestroyFramebuffer>();
++        depth.framebuffers.remove(&f.framebuffer);
++    }
++    generated::h_vkDestroyFramebuffer(s, record)
++}
++
++unsafe fn variant(s: &mut Server, pass_id: u64, framebuffer: u64) -> Option<VkRenderPass> {
++    let depth = s.depth.as_ref()?;
++    let pass = depth.passes.get(&pass_id)?;
++    let slots = depth.framebuffers.get(&framebuffer)?;
++    if let Some(&cached) = pass.variants.get(slots) {
++        return (cached != 0).then_some(cached);
++    }
++    let eligible: Vec<_> = pass
++        .candidates
++        .iter()
++        .copied()
++        .filter(|i| slots.binary_search(i).is_ok())
++        .collect();
++    let slots = slots.clone();
++    let handle = if eligible.is_empty() {
++        0
++    } else {
++        let mut wire = pass.wire.clone();
++        (pass.create)(s, wire.as_mut_ptr().cast(), &eligible)
++    };
++    s.depth
++        .as_mut()?
++        .passes
++        .get_mut(&pass_id)?
++        .variants
++        .insert(slots, handle);
++    (handle != 0).then_some(handle)
++}
++
++unsafe fn begin_info(s: &mut Server, record: *mut u8, offset: i64) -> *const VkRenderPassBeginInfo {
++    let info = rt::at::<VkRenderPassBeginInfo>(record, offset);
++    let replacement = variant(s, (*info).renderPass, (*info).framebuffer);
++    generated::patch_VkRenderPassBeginInfo(s, record, info);
++    if let Some(pass) = replacement {
++        (*info).renderPass = pass;
++    }
++    info
++}
++
++pub unsafe fn h_vkCmdBeginRenderPass(s: &mut Server, record: *mut u8) -> *mut u8 {
++    let f = &*record.add(8).cast::<frame::vkCmdBeginRenderPass>();
++    let info = begin_info(s, record, f.pRenderPassBegin);
++    (s.fns.vkCmdBeginRenderPass)(s.cb, info, f.contents);
++    rt::next(record)
++}
++
++pub unsafe fn h_vkCmdBeginRenderPass2(s: &mut Server, record: *mut u8) -> *mut u8 {
++    let f = &*record.add(8).cast::<frame::vkCmdBeginRenderPass2>();
++    let info = begin_info(s, record, f.pRenderPassBegin);
++    let subpass = rt::at::<VkSubpassBeginInfo>(record, f.pSubpassBeginInfo);
++    generated::patch_VkSubpassBeginInfo(s, record, subpass);
++    (s.fns.vkCmdBeginRenderPass2)(s.cb, info, subpass);
++    rt::next(record)
++}
++
++pub unsafe fn h_vkCmdBeginRendering(s: &mut Server, record: *mut u8) -> *mut u8 {
++    if let Some(depth) = &s.depth {
++        let f = &*record.add(8).cast::<frame::vkCmdBeginRendering>();
++        let info = &*rt::at::<VkRenderingInfo>(record, f.pRenderingInfo);
++        let attachment = rt::at::<VkRenderingAttachmentInfo>(record, info.pDepthAttachment as i64);
++        if let Some(a) = attachment.as_mut()
++            && depth.views.contains(&a.imageView)
++        {
++            preserve(a.imageLayout, &mut a.loadOp, &mut a.storeOp);
++        }
++    }
++    generated::h_vkCmdBeginRendering(s, record)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_persistent_depth_images_with_a_later_read_path_qualify() {
++        for usage in [0x21, 0x24, 0xa0, 0xa7] {
++            assert!(reusable(usage, 0));
++        }
++        for (usage, flags) in [(0x20, 0), (0x14, 0), (0xe0, 0), (0xa7, 0x400)] {
++            assert!(!reusable(usage, flags));
++        }
++    }
++
++    #[test]
++    fn retain_discarded_depth_without_overriding_clear_or_undefined_layout() {
++        for (layout, mut load, mut store, expected) in [
++            // Unity loads a depth attachment discarded by an earlier pass.
++            (DEPTH_STENCIL_ATTACHMENT_OPTIMAL, LOAD, STORE_DONT_CARE, (LOAD, STORE)),
++            // ANGLE samples depth after an intervening pass in GENERAL.
++            (GENERAL, LOAD_DONT_CARE, STORE_DONT_CARE, (LOAD, STORE)),
++            // Keep an explicit CLEAR, an undefined initial layout and NONE operations.
++            (DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1, STORE_DONT_CARE, (1, STORE)),
++            (0, LOAD_DONT_CARE, STORE_DONT_CARE, (LOAD_DONT_CARE, STORE_DONT_CARE)),
++            (
++                DEPTH_STENCIL_READ_ONLY_OPTIMAL,
++                1000400000,
++                1000301000,
++                (1000400000, 1000301000),
++            ),
++        ] {
++            preserve(layout, &mut load, &mut store);
++            assert_eq!((load, store), expected);
++        }
++    }
++}
+diff --git a/runtime/droidloom-gpu-server/src/main.rs b/runtime/droidloom-gpu-server/src/main.rs
+index ae31b8e..e1757fc 100644
+--- a/runtime/droidloom-gpu-server/src/main.rs
++++ b/runtime/droidloom-gpu-server/src/main.rs
+@@ -6,6 +6,7 @@
+ #![allow(non_snake_case)]
+
+ mod compressed;
++mod depth;
+ mod generated;
+ mod gpu;
+ mod layouts;
+diff --git a/runtime/droidloom-gpu-server/src/manual.rs b/runtime/droidloom-gpu-server/src/manual.rs
+index 94fca18..7a3bb97 100644
+--- a/runtime/droidloom-gpu-server/src/manual.rs
++++ b/runtime/droidloom-gpu-server/src/manual.rs
+@@ -201,16 +201,6 @@ pub unsafe fn h_vkCreateInstance(s: &mut Server, record: *mut u8) -> *mut u8 {
+         let mut instance: VkInstance = 0;
+         let result = (s.fns.vkCreateInstance)(info, core::ptr::null(), &raw mut instance);
+         if result == VK_SUCCESS {
+-            let app = &*(*info).pApplicationInfo;
+-            if s.android
+-                && !app.pApplicationName.is_null()
+-                && CStr::from_ptr(app.pApplicationName) == c"com.miHoYo.GenshinImpact"
+-                && !app.pEngineName.is_null()
+-                && CStr::from_ptr(app.pEngineName) == c"ANGLE"
+-                && crate::gpu::driver(&s.gpu).as_deref() == Some("nvidia")
+-            {
+-                s.preserve_genshin_depth = true;
+-            }
+             let gipa = s.gipa;
+             s.fns.load_instance(gipa, instance);
+             s.set((*f).pInstance, instance as u64);
+@@ -220,69 +210,6 @@ pub unsafe fn h_vkCreateInstance(s: &mut Server, record: *mut u8) -> *mut u8 {
+     }
+ }
+
+-/// Genshin's half-resolution effects sample D24 after ANGLE has discarded it.
+-/// Preserve depth through the intervening render passes on NVIDIA.
+-fn preserve_d24_contents(
+-    format: VkFormat,
+-    initial_layout: VkImageLayout,
+-    load: &mut VkAttachmentLoadOp,
+-    store: &mut VkAttachmentStoreOp,
+-) {
+-    const D24_UNORM_S8_UINT: VkFormat = 129;
+-    const GENERAL: VkImageLayout = 1;
+-    const DEPTH_STENCIL_ATTACHMENT_OPTIMAL: VkImageLayout = 3;
+-    const DEPTH_STENCIL_READ_ONLY_OPTIMAL: VkImageLayout = 4;
+-    const LOAD: VkAttachmentLoadOp = 0;
+-    const LOAD_DONT_CARE: VkAttachmentLoadOp = 2;
+-    const STORE: VkAttachmentStoreOp = 0;
+-    const STORE_DONT_CARE: VkAttachmentStoreOp = 1;
+-
+-    if format == D24_UNORM_S8_UINT
+-        && matches!(initial_layout, GENERAL | DEPTH_STENCIL_ATTACHMENT_OPTIMAL | DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+-    {
+-        if *load == LOAD_DONT_CARE {
+-            *load = LOAD;
+-        }
+-        if *store == STORE_DONT_CARE {
+-            *store = STORE;
+-        }
+-    }
+-}
+-
+-pub unsafe fn h_vkCreateRenderPass(s: &mut Server, record: *mut u8) -> *mut u8 {
+-    unsafe {
+-        if s.preserve_genshin_depth {
+-            let f = record.add(8).cast::<frame::vkCreateRenderPass>();
+-            let info = &*rt::at::<VkRenderPassCreateInfo>(record, (*f).pCreateInfo);
+-            let attachments = rt::at::<VkAttachmentDescription>(record, info.pAttachments as i64);
+-            for index in 0..info.attachmentCount as usize {
+-                let attachment = &mut *attachments.add(index);
+-                preserve_d24_contents(
+-                    attachment.format, attachment.initialLayout, &mut attachment.loadOp, &mut attachment.storeOp,
+-                );
+-            }
+-        }
+-        crate::generated::h_vkCreateRenderPass(s, record)
+-    }
+-}
+-
+-pub unsafe fn h_vkCreateRenderPass2(s: &mut Server, record: *mut u8) -> *mut u8 {
+-    unsafe {
+-        if s.preserve_genshin_depth {
+-            let f = record.add(8).cast::<frame::vkCreateRenderPass2>();
+-            let info = &*rt::at::<VkRenderPassCreateInfo2>(record, (*f).pCreateInfo);
+-            let attachments = rt::at::<VkAttachmentDescription2>(record, info.pAttachments as i64);
+-            for index in 0..info.attachmentCount as usize {
+-                let attachment = &mut *attachments.add(index);
+-                preserve_d24_contents(
+-                    attachment.format, attachment.initialLayout, &mut attachment.loadOp, &mut attachment.storeOp,
+-                );
+-            }
+-        }
+-        crate::generated::h_vkCreateRenderPass2(s, record)
+-    }
+-}
+-
+ /// Show Android only the GPUs it was given.
+ pub unsafe fn h_vkEnumeratePhysicalDevices(s: &mut Server, record: *mut u8) -> *mut u8 {
+     unsafe {
+@@ -1215,6 +1142,12 @@ pub unsafe fn h_vkCreateImage(s: &mut Server, record: *mut u8) -> *mut u8 {
+         let device = s.h((*f).device) as usize;
+         let info: *mut VkImageCreateInfo = rt::at(record, (*f).pCreateInfo);
+         patch_VkImageCreateInfo(s, record, info);
++        if let Some(depth) = &mut s.depth
++            && (*info).format == crate::depth::D24S8
++            && crate::depth::reusable((*info).usage, (*info).flags)
++        {
++            depth.images.insert((*f).pImage);
++        }
+         let buffer = find::<VkImportMemoryFdInfoKHR>((*info).pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR).map(|import| (*import).fd);
+         unlink((&raw mut (*info).pNext).cast(), VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR);
+         let image = match buffer {
+@@ -1347,6 +1280,9 @@ pub unsafe fn import_gralloc(s: &Server, device: usize, image: VkImage, fd: c_in
+ pub unsafe fn h_vkDestroyImage(s: &mut Server, record: *mut u8) -> *mut u8 {
+     unsafe {
+         let f = record.add(8).cast::<frame::vkDestroyImage>();
++        if let Some(depth) = &mut s.depth {
++            depth.images.remove(&(*f).image);
++        }
+         let device = s.h((*f).device) as usize;
+         if let Some(shadow) = s.shadows.remove(&(*f).image) {
+             crate::shadow::destroy(s, device, shadow);
+diff --git a/runtime/droidloom-gpu-server/src/rt.rs b/runtime/droidloom-gpu-server/src/rt.rs
+index e200c52..d74ee09 100644
+--- a/runtime/droidloom-gpu-server/src/rt.rs
++++ b/runtime/droidloom-gpu-server/src/rt.rs
+@@ -24,8 +24,15 @@ pub const SLOTS: usize = 1024;
+
+ pub const TABLE: [Handler; SLOTS] = {
+     let mut table = crate::generated::TABLE;
+-    table[op::vkCreateRenderPass as usize] = crate::manual::h_vkCreateRenderPass;
+-    table[op::vkCreateRenderPass2 as usize] = crate::manual::h_vkCreateRenderPass2;
++    table[op::vkCreateRenderPass as usize] = crate::depth::h_vkCreateRenderPass;
++    table[op::vkCreateRenderPass2 as usize] = crate::depth::h_vkCreateRenderPass2;
++    table[op::vkDestroyRenderPass as usize] = crate::depth::h_vkDestroyRenderPass;
++    table[op::vkCreateFramebuffer as usize] = crate::depth::h_vkCreateFramebuffer;
++    table[op::vkDestroyFramebuffer as usize] = crate::depth::h_vkDestroyFramebuffer;
++    table[op::vkDestroyImageView as usize] = crate::depth::h_vkDestroyImageView;
++    table[op::vkCmdBeginRenderPass as usize] = crate::depth::h_vkCmdBeginRenderPass;
++    table[op::vkCmdBeginRenderPass2 as usize] = crate::depth::h_vkCmdBeginRenderPass2;
++    table[op::vkCmdBeginRendering as usize] = crate::depth::h_vkCmdBeginRendering;
+     table[op::vkGetImageSparseMemoryRequirements as usize] = crate::sparse::h_vkGetImageSparseMemoryRequirements;
+     table[op::vkGetImageSparseMemoryRequirements2 as usize] = crate::sparse::h_vkGetImageSparseMemoryRequirements2;
+     table
+@@ -98,8 +105,8 @@ pub struct Server {
+     pub android: bool,
+     /// Only the mixed-GPU single-window path keeps private layers in VRAM.
+     pub private_layers: bool,
+-    /// Keep the D24 depth ANGLE's passes discard and Genshin later samples.
+-    pub preserve_genshin_depth: bool,
++    /// Preserve reusable depth attachments on Android's NVIDIA forwarding path.
++    pub depth: Option<crate::depth::Depth>,
+     /// Gralloc buffers imported at image creation, freed with their image.
+     pub image_memory: HashMap<u64, VkDeviceMemory>,
+     /// Host timeline semaphores and the client's kernel timeline for each.
+@@ -148,6 +155,8 @@ impl Server {
+         if table == libc::MAP_FAILED {
+             fail("map the handle table");
+         }
++        let depth = (android && crate::gpu::driver(&gpu).as_deref() == Some("nvidia"))
++            .then(crate::depth::Depth::default);
+         let mut fns = Fns::missing();
+         // SAFETY: the loader's global commands.
+         unsafe { fns.load_global(gipa, 0) };
+@@ -175,7 +184,7 @@ impl Server {
+             gpu,
+             android,
+             private_layers: false,
+-            preserve_genshin_depth: false,
++            depth,
+             image_memory: HashMap::new(),
+             semaphore_timelines: HashMap::new(),
+             shadows: HashMap::new(),

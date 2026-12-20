@@ -69,6 +69,16 @@ advertising NVIDIA modifiers keep their existing path. Install the matching
 GPU server and Vulkan HAL together because the wire protocol has changed.
 The extra allocator library is specific to the vendor build above.
 
+### Depth artifacts on NVIDIA
+
+Some Android games read depth data after a render pass has marked it as
+disposable. This can leave a grid on surfaces when the camera moves. The
+GPU server checks the bound D24S8 attachment and preserves depth when the
+image supports a later read through sampling, transfer or an input attachment.
+It skips transient and aliased images and keeps explicit clears and stencil
+operations intact. The same rule applies across games without a package list
+or per-game settings.
+
 ## Build
 
 From the project root, run `./build.sh`. It fetches the selected upstream commits, applies the patch series, builds the driver and writes `dist/waydroid-nvidia-android13-x86_64.tar.gz`. It records the resolved commits in `source/upstream-commits.txt` inside the archive.
